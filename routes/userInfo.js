@@ -1,42 +1,68 @@
 const express = require("express");
 require("dotenv").config();
 const { GoogleGenAI, Type } = require("@google/genai");
+const Groq = require("groq-sdk");
 const router = express.Router();
 const connectionPromise = require("./connection.js");
 const multer = require("multer");
 const fs = require("fs");
 const path = require("path");
-const crpto = require("crypto");
-const { type } = require("os");
+const crypto = require("crypto");
 const ws = require("ws");
+let verificationColumnsEnsured = false;
+
+function ensureUploadDirectories() {
+  fs.mkdirSync(path.join(__dirname, "../eval", "images"), { recursive: true });
+  fs.mkdirSync(path.join(__dirname, "../public", "posts"), { recursive: true });
+}
+
+function getGeminiClient() {
+  const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "")
+    .replace(/^"|"$/g, "")
+    .trim();
+
+  if (!apiKey) {
+    throw new Error(
+      "Missing GEMINI_API_KEY. Add a valid Gemini API key to the .env file."
+    );
+  }
+
+  return new GoogleGenAI({ apiKey });
+}
+
+function getGroqClient() {
+  const apiKey = (process.env.GROQ_API_KEY || "")
+    .replace(/^"|"$/g, "")
+    .trim();
+
+  if (!apiKey) {
+    throw new Error(
+      "Missing GROQ_API_KEY. Add a valid Groq API key to the .env file."
+    );
+  }
+
+  return new Groq({ apiKey });
+}
+
 const storage = multer.diskStorage({
-  limits: {
-    fileSize: 20 * 1024 * 1024, // 20 Megabytes in bytes
+   limits: {
+   fileSize: 50 * 1024 * 1024, // 50 Megabytes for videos
     files: 5, // Max 5 files
     fieldSize: 10 * 1024 * 1024,
   },
   destination: (req, file, cb) => {
+    ensureUploadDirectories();
     cb(null, path.join(__dirname, "../eval", "images"));
   },
-  filename: (req, file, cb) => {
-    async function assignName(r) {
-      try {
-        let request = await r;
-        let content = request.body.content;
-        let contentHash = generateHash(content);
-        contentHash = contentHash.substring(43, 63);
-        let ext = file.mimetype.split("/")[1];
-        let name = contentHash;
-        return cb(null, name + "." + ext);
-      } catch (e) {
-        console.error("Error while naming file: " + e.code + "\n" + e);
-        return JSON.stringify({
-          message: "Error occured while uploading image, please try again",
-          color: "orange",
-        });
-      }
+   filename: (req, file, cb) => {
+    try {
+      let ext = file.mimetype.split("/")[1];
+      let randomName = crypto.randomBytes(16).toString("hex");
+      return cb(null, randomName + "." + ext);
+    } catch (e) {
+      console.error("Error while naming file: " + e.code + "\n" + e);
+      return cb(e);
     }
-    assignName(req);
   },
 });
 const upload = multer({ storage });
@@ -64,6 +90,14 @@ const imageEvalPrompt =
   "confidence: A percentage score (0–100) of how confident you are." +
   'Always be strict when detecting nudity or inappropriacy. If unsure, lean toward "DECLINED".' +
   'If the image is declined, suggest a general reason (e.g., "Contains nudity", "Hate symbol detected").';
+
+const aiVideoDetectionPrompt =
+  "You are an AI media forensics agent for MILES. Analyze the following video and determine if it is AI-generated or synthetically created." +
+  "Look for signs such as: unnatural motion, inconsistent lighting, morphing faces, unrealistic textures, deepfake artifacts, or any other indicators of AI generation." +
+  "Return a JAVASCRIPT OBJECT with:" +
+  'decision: "AI_GENERATED" or "AUTHENTIC".' +
+  "confidence: A percentage score (0-100) of how confident you are." +
+  "reason: A short explanation of what signals led to this decision.";
 
 //Prompt for credibility check
 var credibilityPrompt = `
@@ -120,7 +154,8 @@ You are an evidence-first fact-checking agent for **MILES (Media & Information L
   * 60–69 → "Somewhat Credible" (yellow)
   * 50–59 → "Low Credibility" (orange)
   * < 50 → "Not Credible" (red)
-* Compute credibility_score by combining: claim-level evidence weights, source reliabilities, recency, and image manipulation likelihood (if image relevant). Document the weighting formula briefly.
+  * 0 → Set to exactly 0 if a central claim is verifiably false, objectively wrong, or completely debunked by solid evidence.
+* Compute credibility_score by combining: claim-level evidence weights, source reliabilities, recency, and image manipulation likelihood (if image relevant). Document the weighting formula briefly. Provide a "score_breakdown" string explicitly explaining why X% is true and why the remaining Y% is unverified/false.
 
 **OUTPUT FORMAT (JAVASCRIPT OBJECT):**
 
@@ -133,6 +168,8 @@ Produce **valid JSON** that matches this schema exactly.
 * When quoting, keep quotes less than 25 words.
 * If you cannot find any reliable sources, set claim_verdict to Insufficient Evidence and claim_score to a conservative low value (e.g., 20–40) with clear rationale.
 * Always include date_of_check and request missing context if that drastically affects credibility (but still produce a best-effort judgment).
+* Carefully categorize the post into a \`sector\` from these options: Politics, Health, Tech, Agriculture, Entertainment, General.
+* **CONTENT GUARDRAILS:** If the user's post is a personal lifestyle update (e.g., "It's my birthday", "I ate pizza"), spam, or completely irrelevant chatter that is not a public claim/news, YOU MUST REJECT IT. Set \`verdict_label\` to EXACTLY "REJECTED_PERSONAL", set \`credibilityScore\` to 0, and \`verdict_color\` to "red". Celebrity news (e.g., "Rihanna's house was shot at") IS considered valid public news and should be allowed (usually categorized as Entertainment).
 
 **EXAMPLE:**
 
@@ -140,8 +177,9 @@ Produce **valid JSON** that matches this schema exactly.
     "credibility_score": 85,
     "verdict_label": "Highly Credible",
     "verdict_color": "green",
-    "explanation": "Multiple primary sources and a fact-check confirm this; no contradictory evidence found."
-
+    "explanation": "Multiple primary sources and a fact-check confirm this; no contradictory evidence found.",
+    "sector": "Politics",
+    "date_of_check": "2024-05-20"
 }
 
 Here is the content:
@@ -209,15 +247,19 @@ const responseStructure = {
       type: Type.INTEGER,
       description: "Overall credibility score from 0 to 100",
     },
+    score_breakdown: {
+      type: Type.STRING,
+      description: "A short 1-2 sentence explanation breaking down the meaning of the score (e.g., '30% because the name is real, but the remaining 70% is completely fabricated').",
+    },
     verdict_label: {
       type: Type.STRING,
       description:
-        'greather or equal to 70 = "Highly Credible" (green), 60 to 69 = "Somewhat Credible" (yellow), 50 to 59 = "Low Credibility" (orange), less than 50 = "Not Credible" (red)',
+        'greather or equal to 70 = "Highly Credible" (green), 60 to 69 = "Somewhat Credible" (yellow), 50 to 59 = "Low Credibility" (orange), less than 50 = "Not Credible" (red). If it is a personal/spam post, use EXACTLY "REJECTED_PERSONAL".',
     },
     verdict_color: {
       type: Type.STRING,
       description:
-        'greather or equal to 70 = "Highly Credible" (green), 60 to 69 = "Somewhat Credible" (yellow), 50 to 59 = "Low Credibility" (orange), less than 50 = "Not Credible" (red)',
+        'greather or equal to 70 = "Highly Credible" (green), 60 to 69 = "Somewhat Credible" (yellow), 50 to 59 = "Low Credibility" (orange), less than 50 = "Not Credible" (red). If rejected, use "red".',
     },
     explanation: {
       type: Type.STRING,
@@ -227,36 +269,463 @@ const responseStructure = {
       type: Type.STRING,
       description: "The date the check was performed (YYYY-MM-DD).",
     },
+    sector: {
+      type: Type.STRING,
+      description: "The topic or sector this post belongs to, e.g., Politics, Health, Tech, Agriculture, Entertainment, or General.",
+    },
   },
 };
 
+const evidenceVerificationPrompt = `
+You are the evidence-based verification engine for MILES (Media & Information Literacy Engagement System).
+
+Your job:
+- Evaluate the credibility of the submitted text and optional image.
+- Break the submission into concrete factual claims.
+- Use grounded external evidence when available.
+- Be conservative: if evidence is weak, mixed, or missing, say that clearly.
+- Never invent source URLs, publications, or facts.
+
+Scoring rules:
+- 70 to 100 = Highly Credible, green
+- 60 to 69 = Somewhat Credible, yellow
+- 50 to 59 = Low Credibility, orange
+- Below 50 = Not Credible, red
+- 0 = Set to exactly 0 if the main claim is verifiably false, a hoax, or totally debunked.
+
+Return valid JSON only. Keep explanations concise and evidence-based. Include a "score_breakdown" string that explains exactly why the score is X% and what the remaining portion means.
+
+For key_claims:
+- Extract up to 3 important factual claims.
+- assessment must be one of: supported, mixed, weak, contradicted, unverified
+- confidence must be one of: high, medium, low
+
+Categorize the post into a sector:
+- sector must be one of: Politics, Health, Tech, Agriculture, Entertainment, General.
+
+If the user's post is a personal lifestyle update (e.g., "It's my birthday"), spam, or irrelevant chatter, you MUST REJECT IT.
+- Set verdict_label to "REJECTED_PERSONAL" and credibilityScore to 0.
+
+For supporting_evidence and contradicting_evidence:
+- Write short evidence summaries, not source titles.
+- Limit each list to at most 3 items.
+
+For recommended_checks:
+- Give practical follow-up checks a user can do next.
+- Limit to at most 3 items.
+
+Here is the content to verify:
+`;
+
+const evidenceResponseStructure = {
+  type: Type.OBJECT,
+  properties: {
+    credibilityScore: {
+      type: Type.INTEGER,
+      description: "Overall credibility score from 0 to 100",
+    },
+    score_breakdown: {
+      type: Type.STRING,
+      description: "A short 1-2 sentence explanation breaking down the meaning of the score (e.g., '30% because the name is real, but the remaining 70% is completely fabricated').",
+    },
+    verdict_label: {
+      type: Type.STRING,
+    },
+    verdict_color: {
+      type: Type.STRING,
+    },
+    explanation: {
+      type: Type.STRING,
+    },
+    date_of_check: {
+      type: Type.STRING,
+    },
+    verification_methodology: {
+      type: Type.STRING,
+    },
+    key_claims: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          claim: {
+            type: Type.STRING,
+          },
+          assessment: {
+            type: Type.STRING,
+          },
+          confidence: {
+            type: Type.STRING,
+          },
+          rationale: {
+            type: Type.STRING,
+          },
+        },
+      },
+    },
+    supporting_evidence: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.STRING,
+      },
+    },
+    contradicting_evidence: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.STRING,
+      },
+    },
+    recommended_checks: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.STRING,
+      },
+    },
+    sector: {
+      type: Type.STRING,
+      description: "The topic or sector this post belongs to, e.g., Politics, Health, Tech, Agriculture, Entertainment, or General.",
+    },
+  },
+};
+
+function inferVerdictColor(score) {
+  if (score >= 70) {
+    return "green";
+  }
+  if (score >= 60) {
+    return "yellow";
+  }
+  if (score >= 50) {
+    return "orange";
+  }
+  return "red";
+}
+
+function inferVerdictLabel(score) {
+  if (score >= 70) {
+    return "Highly Credible";
+  }
+  if (score >= 60) {
+    return "Somewhat Credible";
+  }
+  if (score >= 50) {
+    return "Low Credibility";
+  }
+  return "Not Credible";
+}
+
+function safeArray(value) {
+  return Array.isArray(value) ? value.filter(Boolean) : [];
+}
+
+function shouldUseGroundedVerification(content, hasImage) {
+  if (hasImage) {
+    return true;
+  }
+
+  const normalizedContent = (content || "").trim();
+  const claimSignals =
+    /\b\d{1,4}\b|%|\$|ksh|million|billion|according to|reported|study|research|official|breaking|news|claim|confirmed|announced|cases|deaths|votes|election|vaccine|virus|earthquake|flood|war\b/i;
+  const sentenceCount = normalizedContent
+    .split(/[.!?]+/)
+    .map((part) => part.trim())
+    .filter(Boolean).length;
+
+  return (
+    normalizedContent.length >= 180 ||
+    sentenceCount >= 2 ||
+    claimSignals.test(normalizedContent)
+  );
+}
+
+function buildVerificationPrompt(content, grounded) {
+  const modeInstruction = grounded
+    ? "Use an evidence-first verification approach. If live web retrieval is unavailable, be explicit about uncertainty and recommend concrete checks."
+    : "Use a rapid credibility triage. Do not wait for live grounding. Base the result on internal reasoning, obvious red flags, and claim structure. Keep recommended checks practical.";
+
+  return `${evidenceVerificationPrompt}\n${modeInstruction}\n\n${content}`;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isRetryableVerificationError(error) {
+  const status = error?.status;
+  const message = String(error?.message || "");
+
+  return (
+    status === 429 ||
+    status === 500 ||
+    status === 503 ||
+    message.includes("fetch failed") ||
+    message.includes("UNAVAILABLE")
+  );
+}
+
+async function generateVerificationResponse(ai, prompt, maxAttempts = 3) {
+  let lastError;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      let isMultimodal = Array.isArray(prompt);
+      let contents;
+
+      if (isMultimodal) {
+        // Build multimodal content array for Gemini
+        const parts = prompt.map((p) => {
+          if (p.inlineData) return p; // image part
+          if (typeof p === 'string') return { text: p };
+          if (p.text) return { text: p.text };
+          return p;
+        });
+        contents = [{ role: "user", parts }];
+      } else {
+        contents = [{ role: "user", parts: [{ text: prompt }] }];
+      }
+
+      const models = ["gemini-2.5-flash", "gemini-1.5-flash"];
+      const modelToUse = models[attempt - 1] || "gemini-1.5-flash";
+      const response = await ai.models.generateContent({
+        model: modelToUse,
+        contents,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: evidenceResponseStructure,
+          temperature: 0.3,
+        }
+      });
+
+      return {
+        text: response.text,
+        candidates: response.candidates || []
+      };
+    } catch (error) {
+      lastError = error;
+      const status = error?.status;
+      if (attempt === maxAttempts || (status !== 429 && status !== 500 && status !== 503)) {
+        throw error;
+      }
+
+      console.error(
+        `Verification request failed on attempt ${attempt}, retrying:`,
+        error
+      );
+      await sleep(1000 * attempt);
+    }
+  }
+
+  throw lastError;
+}
+
+function parseStoredVerification(value) {
+  if (!value) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    console.error("Error parsing verification JSON:", error);
+    return null;
+  }
+}
+
+function extractGroundingMetadata(response) {
+  return response?.candidates?.[0]?.groundingMetadata || null;
+}
+
+function extractGroundedSources(response) {
+  const metadata = extractGroundingMetadata(response);
+  const chunks = metadata?.groundingChunks || [];
+  const seen = new Set();
+  const sources = [];
+
+  chunks.forEach((chunk) => {
+    const candidate = chunk.web || chunk.retrievedContext || chunk.maps;
+    const url = candidate?.uri;
+    if (!url || seen.has(url)) {
+      return;
+    }
+
+    seen.add(url);
+    sources.push({
+      title: candidate.title || candidate.text || "Source",
+      url,
+      domain: candidate.domain || "",
+    });
+  });
+
+  return sources.slice(0, 6);
+}
+
+function extractEvidenceTraces(response, sources) {
+  const metadata = extractGroundingMetadata(response);
+  const supports = metadata?.groundingSupports || [];
+  const chunks = metadata?.groundingChunks || [];
+
+  return supports
+    .map((support) => {
+      const segmentText = support?.segment?.text;
+      const citedSources = safeArray(support?.groundingChunkIndices)
+        .map((index) => {
+          const chunk = chunks[index];
+          const candidate = chunk?.web || chunk?.retrievedContext || chunk?.maps;
+          if (!candidate?.uri) {
+            return null;
+          }
+
+          return (
+            sources.find((source) => source.url === candidate.uri) || {
+              title: candidate.title || candidate.text || "Source",
+              url: candidate.uri,
+              domain: candidate.domain || "",
+            }
+          );
+        })
+        .filter(Boolean);
+
+      if (!segmentText || citedSources.length === 0) {
+        return null;
+      }
+
+      return {
+        segment: segmentText,
+        sources: citedSources.slice(0, 3),
+      };
+    })
+    .filter(Boolean)
+    .slice(0, 5);
+}
+
+function normalizeVerificationResult(aiResponse, response) {
+  const score = Number.isFinite(aiResponse?.credibilityScore)
+    ? aiResponse.credibilityScore
+    : 35;
+  const sources = extractGroundedSources(response);
+  const metadata = extractGroundingMetadata(response);
+
+  return {
+    credibilityScore: score,
+    verdict_label: aiResponse?.verdict_label || inferVerdictLabel(score),
+    verdict_color: aiResponse?.verdict_color || inferVerdictColor(score),
+    explanation:
+      aiResponse?.explanation ||
+      "Verification completed with limited evidence. Review the listed sources before relying on this content.",
+    date_of_check:
+      aiResponse?.date_of_check || new Date().toISOString().slice(0, 10),
+    verification_methodology:
+      aiResponse?.verification_methodology ||
+      (sources.length > 0
+        ? "Grounded web verification with claim decomposition."
+        : "Model-only verification with no grounded sources returned."),
+    score_breakdown: aiResponse?.score_breakdown || null,
+    key_claims: safeArray(aiResponse?.key_claims).slice(0, 3),
+    supporting_evidence: safeArray(aiResponse?.supporting_evidence).slice(0, 3),
+    contradicting_evidence: safeArray(aiResponse?.contradicting_evidence).slice(
+      0,
+      3
+    ),
+    recommended_checks: safeArray(aiResponse?.recommended_checks).slice(0, 3),
+    sources,
+    retrieval_queries: safeArray(
+      metadata?.webSearchQueries || metadata?.retrievalQueries
+    ).slice(0, 5),
+    evidence_traces: extractEvidenceTraces(response, sources),
+  };
+}
+
+async function ensureVerificationColumns() {
+  if (verificationColumnsEnsured) {
+    return;
+  }
+
+  const connection = await connectionPromise;
+  const [verificationColumn] = await connection.query(
+    "show columns from posts like 'verification_json'"
+  );
+
+  if (verificationColumn.length === 0) {
+    await connection.query(
+      "alter table posts add column verification_json longtext null"
+    );
+  }
+
+  const [sectorColumn] = await connection.query(
+    "show columns from posts like 'sector'"
+  );
+  if (sectorColumn.length === 0) {
+    await connection.query(
+      "alter table posts add column sector varchar(255) default 'General'"
+    );
+  }
+
+  const [claimCountColumn] = await connection.query(
+    "show columns from posts like 'claim_count'"
+  );
+  if (claimCountColumn.length === 0) {
+    await connection.query(
+      "alter table posts add column claim_count int default 1"
+    );
+  }
+
+const [createdAtColumn] = await connection.query(
+    "show columns from posts like 'created_at'"
+  );
+  if (createdAtColumn.length === 0) {
+    await connection.query(
+      "alter table posts add column created_at timestamp default current_timestamp"
+    );
+  }
+
+  const [aiGeneratedColumn] = await connection.query(
+    "show columns from posts like 'is_ai_generated'"
+  );
+  if (aiGeneratedColumn.length === 0) {
+    await connection.query(
+      "alter table posts add column is_ai_generated tinyint(1) default 0"
+    );
+  }
+
+  const [aiVideoFlagColumn] = await connection.query(
+    "show columns from posts like 'ai_video_flag'"
+  );
+  if (aiVideoFlagColumn.length === 0) {
+    await connection.query(
+      "alter table posts add column ai_video_flag text null"
+    );
+  }
+
+ verificationColumnsEnsured = true;
+}
+
 //Generate hash for  image name
 function generateHash(data) {
-  let hash = crpto.createHash("sha256").update(data).digest("hex");
+  let hash = crypto.createHash("sha256").update(data).digest("hex");
   return hash;
 }
 
-async function fileToGenerativePart(path, mimeType) {
+async function fileToGenerativePart(filePath, mimeType) {
+  const base64Str = fs.readFileSync(filePath, { encoding: "base64" });
   return {
     inlineData: {
-      data: fs.readFileSync(path, { encoding: "base64" }),
-      mimeType,
-    },
+      data: base64Str,
+      mimeType
+    }
   };
 }
 
 //Web Socket for chatbot
-const wss = new ws.Server({ port: process.env.WSS });
-console.log("Web Socket server started on ws://localhost:5001");
+const wss = new ws.Server({ port: process.env.WSS || 5001 });
+console.log("Web Socket server started on ws://localhost:" + (process.env.WSS || 5001));
 
-const chatbot = new GoogleGenAI({});
 const idempotentKeys = [];
 
 wss.on("connection", async function (ws) {
   ws.on("message", async function (clientData) {
-    let messsage = clientData.toString();
-    message = await JSON.parse(messsage);
-    let key = messsage.key;
+    let messageString = clientData.toString();
+    let message = await JSON.parse(messageString);
+    let key = message.key;
     let keyExists = false;
     for (let i = 0; i < idempotentKeys.length; i++) {
       if (key == idempotentKeys[i]) {
@@ -277,21 +746,67 @@ wss.on("connection", async function (ws) {
     }
 
     const prompt = message.promptToSend;
-    const response = await chatbot.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: milesPersona + prompt,
-    });
+    const chatbot = getGeminiClient();
+    try {
+      const completion = await chatbot.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        config: { systemInstruction: milesPersona }
+      });
 
-    if (response.text) {
-      ws.send(response.text);
-    } else {
-      ws.send(response.promptFeedback);
+      if (completion.text) {
+        ws.send(completion.text);
+      }
+    } catch (e) {
+      console.error("Chatbot error:", e);
+      ws.send("I'm currently unable to respond. Please try again later.");
     }
   });
 
   ws.on("close", function () {
     console.log("Client Disconnected");
   });
+});
+
+// Ensure profile_picture column exists
+async function ensureProfilePictureColumn() {
+  const connection = await connectionPromise;
+  const [col] = await connection.query("SHOW COLUMNS FROM users LIKE 'profile_picture'");
+  if (col.length === 0) {
+    await connection.query("ALTER TABLE users ADD COLUMN profile_picture varchar(500) DEFAULT NULL");
+    console.log("Added profile_picture column to users table.");
+  }
+}
+ensureProfilePictureColumn().catch(console.error);
+
+// Multer storage for profile pictures
+const profilePicStorage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    const dir = path.join(__dirname, "../public", "profile-pics");
+    fs.mkdirSync(dir, { recursive: true });
+    cb(null, dir);
+  },
+  filename: (req, file, cb) => {
+    const ext = file.mimetype.split("/")[1];
+    const unique = `${req.session.user.email.replace(/[^a-z0-9]/gi, "_")}_${Date.now()}.${ext}`;
+    cb(null, unique);
+  }
+});
+const uploadProfilePic = multer({ storage: profilePicStorage, limits: { fileSize: 5 * 1024 * 1024 } });
+
+// Profile picture upload endpoint
+router.post("/profile/picture", uploadProfilePic.single("profile_picture"), async (req, res) => {
+  if (!req.session.user) return res.status(401).json({ message: "Not authenticated" });
+  if (!req.file) return res.status(400).json({ message: "No file uploaded" });
+  try {
+    const picPath = "profile-pics/" + req.file.filename;
+    const connection = await connectionPromise;
+    await connection.query("UPDATE users SET profile_picture = ? WHERE email = ?", [picPath, req.session.user.email]);
+    return res.json({ message: "Profile picture updated!", path: picPath });
+  } catch (err) {
+    console.error("Error saving profile picture:", err);
+    return res.status(500).json({ message: "Failed to save profile picture" });
+  }
 });
 
 // Profile page
@@ -305,7 +820,7 @@ router.get("/profile", (req, res) => {
     let connection = await connectionPromise;
     var user = req.session.user.email;
     var [userInfo] = await connection.query(
-      "select username, rep_points, reviews_given, no_of_posts from users where email = ?",
+      "select username, rep_points, reviews_given, no_of_posts, profile_picture from users where email = ?",
       [user]
     );
     userInfo = userInfo[0];
@@ -335,16 +850,17 @@ router.get("/post", (req, res) => {
     res.render("401");
   }
 });
-
-router.post("/post", upload.single("image"), (req, res) => {
+router.post("/post", upload.single("media"), (req, res) => {
   async function imageEval(prompt, fileName) {
-    const ai = new GoogleGenAI({});
+    const ai = getGeminiClient();
     const response = await ai.models.generateContent({
       model: "gemini-2.5-flash",
-      contents: prompt,
+      contents: [{ role: "user", parts: prompt }],
+      config: { responseMimeType: "application/json" }
     });
 
-    if (response.text) {
+    const responseText = response.text;
+    if (responseText) {
       let source = path.join(__dirname, "../eval", "images", fileName);
       let destination = path.join(__dirname, "../public", "posts", fileName);
       await fs.copyFile(source, destination, (err) => {
@@ -364,12 +880,23 @@ router.post("/post", upload.single("image"), (req, res) => {
         console.log("Sucessfully deleted image from evaluation.");
       });
 
-      let output = [fileName, response.text];
-      console.log("Evaluation success!");
+      // Parse decision from the response
+      try {
+        const parsed = JSON.parse(responseText);
+        if (parsed.decision === "DECLINED") {
+          let imagepath = path.join(__dirname, "../eval", "images", fileName);
+          fs.unlink(imagepath, (err) => { if (err) console.error(err); });
+          return res.json({
+            message: "Inappropriate content detected! Please upload data that aligns with our guidelines.",
+            color: "red",
+          });
+        }
+      } catch (_) { /* If parse fails, proceed — approval assumed */ }
 
+      let output = [fileName, responseText];
+      console.log("Evaluation success!");
       return output;
     } else {
-      //Delete the file and send error message
       console.log("Evaluation failed");
       let imagepath = path.join(__dirname, "../eval", "images", fileName);
       fs.unlink(imagepath, (err) => {
@@ -387,112 +914,230 @@ router.post("/post", upload.single("image"), (req, res) => {
     }
   }
 
-  async function checkCredibility(prompt) {
-    const ai = new GoogleGenAI({});
-    const response = await ai.models.generateContent({
-      model: "gemini-2.5-flash",
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: responseStructure,
-      },
-    });
+  async function checkCredibility(prompt, useGrounding) {
+    const ai = getGeminiClient();
+    const response = await generateVerificationResponse(ai, prompt);
 
-    if (response.text) {
-      return JSON.parse(response.text);
-    } else {
+    if (!response.text) {
       console.log(response.promptFeedback);
+      throw new Error("No verification response was returned by the model.");
     }
+
+    const result = normalizeVerificationResult(JSON.parse(response.text), response);
+
+    // Detect AI-generated content with a fast secondary call via Gemini
+    try {
+      const textToCheck = typeof prompt === 'string' ? prompt : (Array.isArray(prompt) ? (prompt.find(p => p.text || (typeof p === 'string')) || {}).text || '' : '');
+      if (textToCheck && textToCheck.length > 50) {
+        const aiDetectResponse = await ai.models.generateContent({
+          model: "gemini-2.5-flash",
+          contents: [{ role: "user", parts: [{ text: `Does the following text appear to have been written by an AI or LLM? Respond ONLY with a JSON object: {"is_ai_generated": true/false, "confidence": "high"|"medium"|"low"}\n\nText:\n${textToCheck.substring(0, 1000)}` }] }],
+          config: { responseMimeType: "application/json" }
+        });
+        const aiDetectResult = JSON.parse(aiDetectResponse.text);
+        result.is_ai_generated = aiDetectResult.is_ai_generated === true && aiDetectResult.confidence !== 'low';
+      } else {
+        result.is_ai_generated = false;
+      }
+    } catch (aiDetectErr) {
+      console.warn("AI detection failed (non-critical):", aiDetectErr.message);
+      result.is_ai_generated = false;
+    }
+
+    return result;
   }
 
   async function main() {
     if (req.session.user) {
+      await ensureVerificationColumns();
+      ensureUploadDirectories();
       fs.readdir(
         path.join(__dirname, "../eval", "images"),
         async (err, files) => {
           if (err) {
-            console.err(
+            console.error(
               "Error while reading dir for image evaluation:\n" + err
             );
-            return;
+            return res.status(500).json({
+              message: "Could not prepare the verification workspace.",
+              color: "red",
+            });
           } else {
-            let content = await req.body.content;
-            let hash = generateHash(content);
-            let targetFile = "";
-            hash = hash.substring(43, 63);
-            files.forEach((file) => {
-              let name = file.split(".")[0];
-              if (name == hash) {
-                targetFile = file;
-              }
-            });
-
-            var imagePath = "";
-            var ext = "";
-            var dbImagePath = null;
-            var imagePassedToAi = null;
-            if (targetFile.trim() != "") {
-              //If the image exists
-              imagePath = path.join(__dirname, "../eval", "images", targetFile);
-              ext = targetFile.split(".")[1];
-              const imageMimeType = "image/" + ext;
-
-              //Create image part for the model
-              const image = await fileToGenerativePart(
-                imagePath,
-                imageMimeType
-              );
-              imagePassedToAi = image;
-              //Create an array for a multimodal prompt
-              console.log("Evaluating image");
-              var multimodalPrompt = [image, { text: imageEvalPrompt }];
-              var output = await imageEval(multimodalPrompt, targetFile); // returns array of filename and response.text if evaal is successful
-              dbImagePath = "posts/" + output[0];
-              console.log("Out of image evaluation function");
-            }
-
-            // Analyze the data and determine credibility
-            var postId = generateHash(content);
-            postId = postId.substring(33, 63);
-            var imageLocation = dbImagePath;
-            var textContent = content;
-            var author = req.session.user.email.split("@")[0];
-
-            if (imagePassedToAi) {
-              multimodalPrompt = [
-                imagePassedToAi,
-                { text: credibilityPrompt + content },
-              ];
-            } else {
-              multimodalPrompt = credibilityPrompt + content;
-            }
-            var aiResponse = await checkCredibility(multimodalPrompt);
-            var credScore = aiResponse.credibilityScore;
-            var aiAnalysis = aiResponse.explanation;
-            var dateOfCheck = aiResponse.date_of_check;
-            var verdictLabel = aiResponse.verdict_label;
-            var verdictColor = aiResponse.verdict_color;
-
-            /*
-            console.log({
-              postId,
-              author,
-              imageLocation,
-              textContent,
-              credScore,
-              dateOfCheck,
-              verdictLabel,
-              verdictColor,
-              aiAnalysis,
-            });
-           */
-
-            // Add data to database.
             try {
+              // Validate: require either text OR media
+              let hasText = req.body.content && req.body.content.trim() !== "";
+              let hasMedia = req.file && req.file.filename;
+
+              if (!hasText && !hasMedia) {
+                return res.json({
+                  message: "Please provide either text content or upload a media file (image/video).",
+                  color: "red",
+                });
+              }
+
+              let content = hasText ? req.body.content.trim() : "";
+              let targetFile = "";
+              // Match uploaded file by req.file if available
+              if (req.file && req.file.filename) {
+                targetFile = req.file.filename;
+              } else {
+                // fallback: hash match for legacy
+                let hash = generateHash(content);
+                hash = hash.substring(43, 63);
+                files.forEach((file) => {
+                  let name = file.split(".")[0];
+                  if (name == hash) {
+                    targetFile = file;
+                  }
+                });
+              }
+
+             var imagePath = "";
+              var ext = "";
+              var dbImagePath = null;
+              var imagePassedToAi = null;
+              var aiVideoFlag = null;
+              if (targetFile.trim() != "") {
+                imagePath = path.join(
+                  __dirname,
+                  "../eval",
+                  "images",
+                  targetFile
+                );
+                ext = targetFile.split(".")[1];
+                const isVideo = req.file?.mimetype?.startsWith("video/");
+                if (isVideo) {
+                  let source = path.join(__dirname, "../eval", "images", targetFile);
+                  let destination = path.join(__dirname, "../public", "posts", targetFile);
+                  fs.copyFileSync(source, destination);
+                  fs.unlinkSync(source);
+                  dbImagePath = "posts/" + targetFile;
+                  imagePassedToAi = null;
+                  console.log("Video saved, running AI detection");
+                  // AI video analysis + AI detection
+                  try {
+                    const videoMime = req.file?.mimetype || "video/mp4";
+                    const videoPart = await fileToGenerativePart(destination, videoMime);
+                    const aiDetectClient = getGeminiClient();
+                    // If no text provided, generate description from video
+                    if (!req.body.content || req.body.content.trim() === "") {
+                      const descResponse = await aiDetectClient.models.generateContent({
+                        model: "gemini-2.5-flash",
+                        contents: [videoPart, { text: "Watch this video carefully and describe what is happening in detail. Identify any claims, information, news, or notable content present. Be factual and concise." }],
+                      });
+                      if (descResponse.text) {
+                        content = descResponse.text.trim();
+                      }
+                    }
+                    // AI-generated video detection
+                    const aiDetectResponse = await aiDetectClient.models.generateContent({
+                      model: "gemini-2.5-flash",
+                      contents: [videoPart, { text: aiVideoDetectionPrompt }],
+                    });
+                    if (aiDetectResponse.text) {
+                      try {
+                        const cleaned = aiDetectResponse.text.replace(/```json|```/g, "").trim();
+                        const parsed = JSON.parse(cleaned);
+                        aiVideoFlag = parsed.decision === "AI_GENERATED" ? `⚠️ This video may be AI-generated (${parsed.confidence}% confidence). ${parsed.reason}` : null;
+                      } catch(e) {
+                        aiVideoFlag = null;
+                      }
+                    }
+                  } catch(e) {
+                    console.warn("AI video analysis failed:", e.message);
+                    aiVideoFlag = null;
+                  }
+                } else {
+                  const imageMimeType = "image/" + ext;
+                  const image = await fileToGenerativePart(imagePath, imageMimeType);
+                  imagePassedToAi = image;
+                  console.log("Evaluating image");
+                  var multimodalPrompt = [image, { text: imageEvalPrompt }];
+                  var output = await imageEval(multimodalPrompt, targetFile);
+                  if (!Array.isArray(output)) {
+                    return;
+                  }
+                  dbImagePath = "posts/" + output[0];
+                  console.log("Out of image evaluation function");
+                   // If no text provided, generate description from the image
+                  if (!content || content.trim() === "") {
+                        try {
+                          const descClient = getGeminiClient();
+                          const descResponse = await descClient.models.generateContent({
+                            model: "gemini-2.5-flash",
+                            contents: [{ role: "user", parts: [imagePassedToAi, { text: "Describe what is shown in this image. Identify any claims, news, text, or notable content present. Be factual and concise." }] }],
+                          });
+                          if (descResponse.text) {
+                            content = descResponse.text.trim();
+                          }
+                        } catch (descErr) {
+                          console.warn("Image description failed:", descErr.message);
+                          content = "Image submitted for credibility analysis.";
+                        }
+                      }
+                    }
+              }
+
+              var postId = generateHash(content);
+              postId = postId.substring(33, 63);
+              var imageLocation = dbImagePath;
+              var textContent = content;
+              var author = req.session.user.email.split("@")[0];
+
+              const useGrounding = shouldUseGroundedVerification(content, Boolean(imagePassedToAi));
+              let aiPrompt = buildVerificationPrompt(content, useGrounding);
+
+              if (imagePassedToAi) {
+                multimodalPrompt = [
+                  { type: "text", text: aiPrompt },
+                  imagePassedToAi
+                ];
+              } else {
+                multimodalPrompt = aiPrompt;
+              }
+
+              var aiResponse = await checkCredibility(multimodalPrompt, useGrounding);
+              var credScore = aiResponse.credibilityScore;
+              var aiAnalysis = aiResponse.explanation;
+              var dateOfCheck = aiResponse.date_of_check;
+              var verdictLabel = aiResponse.verdict_label;
+              var verdictColor = aiResponse.verdict_color;
+              var sector = req.body.sector || aiResponse.sector || "General";
+              var verificationJson = JSON.stringify(aiResponse);
+              if (verdictLabel === "REJECTED_PERSONAL") {
+                console.log("Blocked personal/spam post from " + author);
+                return res.json({
+                  message: "MILES is dedicated to news, claims, and media analysis. Please refrain from personal lifestyle posts, spam, or irrelevant chatter.",
+                  color: "red"
+                });
+              }
+              var claimCount = 1;
+              try {
+                const connection = await connectionPromise;
+                const keywords = textContent.replace(/[^a-zA-Z0-9 ]/g, "").split(" ").filter(w => w.length > 4).slice(0, 5);
+                if (keywords.length > 0) {
+                  const likeClause = keywords.map(() => "text_content LIKE ?").join(" OR ");
+                  const likeValues = keywords.map(w => `%${w}%`);
+                  const [similar] = await connection.query(`SELECT COUNT(*) as cnt FROM posts WHERE ${likeClause}`, likeValues);
+                  claimCount = (similar[0].cnt || 0) + 1;
+                }
+              } catch (claimErr) {
+                console.warn("Claim count error:", claimErr.message);
+              }
+
+              // Guardrail Check: Block Personal/Spam Posts
+              if (verdictLabel === "REJECTED_PERSONAL") {
+                console.log("Blocked personal/spam post from " + author);
+                return res.json({
+                  message: "MILES is dedicated to news, claims, and media analysis. Please refrain from personal lifestyle posts, spam, or irrelevant chatter.",
+                  color: "red"
+                });
+              }
+
               const connection = await connectionPromise;
 
-              let dbQuery =
-                "insert into posts(post_id, author, image_location, text_content, credibility_score, date_of_check, verdict_label, verdict_color, ai_analysis) values(?, ?, ?, ?, ?, ?, ?, ?, ? );";
+             let dbQuery =
+                "insert into posts(post_id, author, image_location, text_content, credibility_score, date_of_check, verdict_label, verdict_color, ai_analysis, verification_json, sector, claim_count, ai_video_flag, created_at) values(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW());";
               let dbArray = [
                 postId,
                 author,
@@ -503,33 +1148,35 @@ router.post("/post", upload.single("image"), (req, res) => {
                 verdictLabel,
                 verdictColor,
                 aiAnalysis,
+                verificationJson,
+                sector,
+                claimCount,
+                aiVideoFlag,
               ];
               await connection.query(dbQuery, dbArray);
 
-              // Add rep points and posts
-              await connection.query(
-                "update users set rep_points = rep_points + 1 where email = ?",
-                [req.session.user.email]
-              );
-              await connection.query(
-                "update users set no_of_posts = no_of_posts + 1 where email = ?",
-                [req.session.user.email]
-              );
-              console.log("Finished loading to database");
+              // Auto-delete safety net
+              await connection.query("DELETE FROM posts WHERE verdict_label = 'REJECTED_PERSONAL'");
 
-              //Send response to user.
-              res.json({
-                message:
-                  "Successfully posted content. Thank you for your contribution.",
-                color: "blue",
-              });
+              // Add rep points and posts
+              await connection.query("update users set rep_points = rep_points + 1 where email = ?", [req.session.user.email]);
+              await connection.query("update users set no_of_posts = no_of_posts + 1 where email = ?", [req.session.user.email]);
+
+              console.log("Finished loading to database");
+              return res.json({ message: "Successfully posted content. Thank you for your contribution.", color: "blue" });
+
             } catch (e) {
-              console.log(
+              console.error(
                 "Error while loading to database. Error Code: " +
                   e.code +
                   "\n" +
                   e
               );
+              return res.status(500).json({
+                message:
+                  "Verification failed on the server. Check the terminal log for the exact error.",
+                color: "red",
+              });
             }
           }
         }
@@ -539,16 +1186,25 @@ router.post("/post", upload.single("image"), (req, res) => {
     }
   }
 
-  main();
+  main().catch((error) => {
+    console.error("Unexpected post route error:", error);
+    if (!res.headersSent) {
+      return res.status(500).json({
+        message: "Unexpected verification error.",
+        color: "red",
+      });
+    }
+  });
 });
 
 //Home page
 router.get("/", (req, res) => {
   async function main() {
+    await ensureVerificationColumns();
     //Fetch posts from database
     const connection = await connectionPromise;
     var [posts] = await connection.query(
-      "select post_id, author, image_location, text_content, credibility_score, verdict_label, verdict_color, ai_analysis from posts limit 10;"
+     "select post_id, author, image_location, text_content, credibility_score, verdict_label, verdict_color, ai_analysis, verification_json, sector, claim_count, created_at, ai_video_flag, is_ai_generated from posts order by created_at desc limit 20;"
     );
 
     //Fetch comments/reviews from database
@@ -559,6 +1215,7 @@ router.get("/", (req, res) => {
     //Add a comment element for each post
     posts.forEach((post) => {
       post.comments = [];
+      post.verification = parseStoredVerification(post.verification_json);
     });
 
     postsCounter = 0;
@@ -570,8 +1227,134 @@ router.get("/", (req, res) => {
       });
     });
 
-    res.render("index", { posts });
+    res.render("index", { posts, pageTitle: "Media Literacy Feed", currentSector: null });
   }
+  if (req.session.user) {
+    main().catch((error) => {
+      console.error("Error fetching posts:", error);
+      res.status(500).render("404");
+    });
+  } else {
+    res.render("401");
+  }
+});
+
+// Single post detail page
+router.get("/posts/:id", (req, res) => {
+  if (!req.session.user) return res.render("401");
+
+  async function main() {
+    await ensureVerificationColumns();
+    const connection = await connectionPromise;
+    const postId = req.params.id;
+
+    const [rows] = await connection.query(
+      "select post_id, author, image_location, text_content, credibility_score, verdict_label, verdict_color, ai_analysis, sector, claim_count, created_at, verification_json, is_ai_generated from posts where post_id = ? limit 1;",
+      [postId]
+    );
+
+    if (!rows.length) return res.status(404).render("404");
+
+    const post = rows[0];
+    post.verification = parseStoredVerification(post.verification_json);
+
+    const [comments] = await connection.query(
+      "select comment_id, post_id, review, commenter from comments where post_id = ? order by comment_id asc",
+      [postId]
+    );
+    post.comments = comments;
+
+    res.render("post-detail", { post });
+  }
+
+  main().catch((err) => {
+    console.error("Post detail error:", err);
+    if (!res.headersSent) res.status(500).send("Server error");
+  });
+});
+
+// Search page
+router.get("/search", (req, res) => {
+  const searchQuery = req.query.q || "";
+
+  async function main() {
+    await ensureVerificationColumns();
+    const connection = await connectionPromise;
+    var [posts] = await connection.query(
+      "select post_id, author, image_location, text_content, credibility_score, verdict_label, verdict_color, ai_analysis, sector, claim_count, created_at, verification_json, is_ai_generated from posts where text_content like ? or author like ? order by created_at desc limit 30;",
+      [`%${searchQuery}%`, `%${searchQuery}%`]
+    );
+
+    //Fetch comments/reviews from database
+    var [comments] = await connection.query(
+      "select comment_id, post_id, review, commenter from comments"
+    );
+
+    //Add a comment element for each post
+    posts.forEach((post) => {
+      post.comments = [];
+      post.verification = parseStoredVerification(post.verification_json);
+    });
+
+    comments.forEach((comment) => {
+      posts.forEach((post) => {
+        if (comment.post_id == post.post_id) {
+          post.comments.push(comment);
+        }
+      });
+    });
+
+    res.render("index", {
+      posts,
+      pageTitle: `Search Results for "${searchQuery}"`,
+      currentSector: null,
+      searchQuery
+    });
+  }
+  if (req.session.user) {
+    main();
+  } else {
+    res.render("401");
+  }
+});
+
+// Sector pages
+router.get("/sectors/:sectorName", (req, res) => {
+  let sectorName = req.params.sectorName;
+  // Capitalize sector name
+  sectorName = sectorName.charAt(0).toUpperCase() + sectorName.slice(1).toLowerCase();
+
+  async function main() {
+    //Fetch posts from database for this specific sector
+    const connection = await connectionPromise;
+    var [posts] = await connection.query(
+      "select post_id, author, image_location, text_content, credibility_score, verdict_label, verdict_color, ai_analysis, sector, claim_count, created_at, verification_json, is_ai_generated from posts where LOWER(sector) = LOWER(?) order by created_at desc limit 20;",
+      [sectorName]
+    );
+
+    //Fetch comments/reviews from database
+    var [comments] = await connection.query(
+      "select comment_id, post_id, review, commenter from comments"
+    );
+
+    //Add a comment element for each post
+    posts.forEach((post) => {
+      post.comments = [];
+      post.verification = parseStoredVerification(post.verification_json);
+    });
+
+    postsCounter = 0;
+    comments.forEach((comment) => {
+      posts.forEach((post) => {
+        if (comment.post_id == post.post_id) {
+          post.comments.push(comment);
+        }
+      });
+    });
+
+    res.render("index", { posts, pageTitle: sectorName + " Sector", currentSector: sectorName });
+  }
+
   if (req.session.user) {
     main();
   } else {
@@ -582,13 +1365,18 @@ router.get("/", (req, res) => {
 //My posts page
 router.get("/myposts", (req, res) => {
   async function main(user) {
+    await ensureVerificationColumns();
     //Fetch data fom database
 
     const connection = await connectionPromise;
     var [posts] = await connection.query(
-      "select post_id, author, image_location, text_content, credibility_score, verdict_label, verdict_color, ai_analysis from posts where author = ? limit 10;",
+      "select post_id, author, image_location, text_content, credibility_score, verdict_label, verdict_color, ai_analysis, sector, claim_count, created_at, verification_json, is_ai_generated from posts where author = ? order by created_at desc limit 10;",
       [user]
     );
+
+    posts.forEach((post) => {
+      post.verification = parseStoredVerification(post.verification_json);
+    });
 
     res.render("myposts", { posts });
   }
@@ -648,6 +1436,45 @@ router.post("/comments", (req, res) => {
     main();
   } else {
     res.render("401");
+  }
+});
+
+// Verify Comment endpoint
+router.post("/verify-comment", async (req, res) => {
+  if (!req.session.user) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+
+  const { comment } = req.body;
+  if (!comment || comment.trim() === "") {
+    return res.status(400).json({ error: "No comment provided" });
+  }
+
+  try {
+    const ai = getGroqClient();
+    const promptText = `You are a fact-checking assistant for MILES. Evaluate the following user comment for credibility.
+Return evaluate credibility on a 0-100 scale. Provide a label, color, and explanation. If the comment is purely an opinion or greeting, label it as "Opinion/Unverifiable" and color it "gray".
+
+You MUST output a valid JSON object with the following keys EXACTLY:
+"credibility_score" (number), "verdict_label" (string), "verdict_color" (string), "explanation" (string).
+
+Comment: "${comment}"`;
+
+    const completion = await ai.chat.completions.create({
+      messages: [{ role: "user", content: promptText }],
+      model: "llama-3.3-70b-versatile",
+      response_format: { type: "json_object" }
+    });
+
+    const result = JSON.parse(completion.choices[0].message.content);
+    res.json(result);
+  } catch (error) {
+    console.error("Comment verification error:", error);
+    res.status(500).json({
+      verdict_label: "Verification Failed",
+      verdict_color: "red",
+      explanation: "Could not verify this comment at the moment due to an AI error or rate limit."
+    });
   }
 });
 
